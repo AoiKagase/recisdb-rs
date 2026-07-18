@@ -252,24 +252,18 @@ impl ThreadedReader {
         }
         debug!("Tuner reader thread exiting.");
     }
-}
 
-impl Drop for ThreadedReader {
-    fn drop(&mut self) {
-        // Signal the reader thread to exit.
+    /// Request that the worker stop before the device's DMA source is stopped.
+    pub(crate) fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
+    }
 
-        // Drop the receiver first so that a blocked sender.send() in the
-        // reader thread immediately wakes with a disconnected-channel error.
-        // Without this, if the queue is full and reader thread is blocked on
-        // send(), it cannot observe the shutdown flag and join() may hang.
+    /// Wait for a previously requested shutdown.  `false` means the worker
+    /// was detached and may still own the source file descriptor.
+    pub(crate) fn join_after_shutdown(&mut self) -> bool {
+        // Dropping the receiver wakes a worker blocked on a full queue.
         let _ = self.receiver.take();
 
-        // Join the reader thread with a timeout to avoid deadlocking the
-        // entire drop chain when the thread is stuck in a blocking device
-        // read syscall (e.g., DVB DVR read after DMX_STOP).
-        // std::thread::JoinHandle::join() has no built-in timeout, so we
-        // poll is_finished() at short intervals.
         if let Some(handle) = self.reader_thread.take() {
             let deadline = Instant::now() + DROP_JOIN_TIMEOUT;
             while !handle.is_finished() && Instant::now() < deadline {
@@ -278,19 +272,27 @@ impl Drop for ThreadedReader {
 
             if handle.is_finished() {
                 let _ = handle.join();
+                true
             } else {
                 warn!(
                     "Tuner reader thread did not exit within {:?}; detaching.",
                     DROP_JOIN_TIMEOUT
                 );
-                // Detach: the thread holds its own copies of the source
-                // and sender, and will exit once it observes the shutdown
-                // flag (via poll timeout) or the source yields an error.
-                // Forgetting the JoinHandle prevents join() from blocking
-                // the drop chain indefinitely.
+                // The worker retains the source and will eventually observe
+                // the shutdown flag.  Do not block the caller indefinitely.
                 std::mem::forget(handle);
+                false
             }
+        } else {
+            true
         }
+    }
+}
+
+impl Drop for ThreadedReader {
+    fn drop(&mut self) {
+        self.request_shutdown();
+        let _ = self.join_after_shutdown();
     }
 }
 

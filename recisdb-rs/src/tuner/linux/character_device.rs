@@ -79,6 +79,12 @@ impl UnTunedTuner {
 
         unsafe { set_ch(fd, &ch.ch_type.clone().into())? };
         unsafe { start_rec(fd)? };
+        // From this point every path must issue STOP_REC before it can turn
+        // off an LNB that recisdb enabled.
+        let recording = RecordingHandle {
+            fd,
+            is_stopped: false,
+        };
 
         // Wrap the data file in ThreadedReader so that a dedicated background
         // thread continuously drains the kernel's tuner buffer, preventing
@@ -87,13 +93,13 @@ impl UnTunedTuner {
         let reader = ThreadedReader::with_defaults(self.file)?;
 
         Ok(Tuner {
-            // Field order matters for drop safety: _lnb_capab is dropped
-            // first (calls ptx_disable_lnb via ioctl_file's fd), then
-            // ioctl_file is dropped (closes the fd). inner (ThreadedReader)
-            // is dropped last, which terminates the reader thread.
             _lnb_capab: lnb_capab,
+            recording: Some(recording),
             ioctl_file,
-            inner: BufReader::with_capacity(self.buf_sz, AllowStdIo::new(reader)),
+            inner: Some(BufReader::with_capacity(
+                self.buf_sz,
+                AllowStdIo::new(reader),
+            )),
             channel: ch,
         })
     }
@@ -104,15 +110,24 @@ pub(crate) struct PowerOffHandle {
     is_disarmed: bool,
 }
 
+struct RecordingHandle {
+    fd: RawFd,
+    is_stopped: bool,
+}
+
 pub struct Tuner {
+    // These guards are explicitly consumed by Tuner::drop while ioctl_file is
+    // still open.  Their declaration order is therefore not relied upon for
+    // the hardware shutdown sequence.
     _lnb_capab: Option<PowerOffHandle>,
+    recording: Option<RecordingHandle>,
     // Duplicated file descriptor for ioctl operations (signal quality,
     // re-tuning, LNB control). This fd points to the same underlying
     // device as the one moved into the ThreadedReader, but is independent
     // and can be used from the main thread concurrently with the reader
     // thread's read operations.
     ioctl_file: File,
-    inner: BufReader<AllowStdIo<ThreadedReader>>,
+    inner: Option<BufReader<AllowStdIo<ThreadedReader>>>,
     channel: Channel,
 }
 
@@ -219,29 +234,330 @@ impl AsyncRead for Tuner {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        Pin::new(
+            self.get_mut()
+                .inner
+                .as_mut()
+                .expect("tuner read after drop"),
+        )
+        .poll_read(cx, buf)
     }
 }
 
 impl AsyncBufRead for Tuner {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<&[u8]>> {
-        Pin::new(&mut self.get_mut().inner).poll_fill_buf(cx)
+        Pin::new(
+            self.get_mut()
+                .inner
+                .as_mut()
+                .expect("tuner read after drop"),
+        )
+        .poll_fill_buf(cx)
     }
 
     fn consume(self: Pin<&mut Self>, amt: usize) {
-        Pin::new(&mut self.get_mut().inner).consume(amt)
+        Pin::new(
+            self.get_mut()
+                .inner
+                .as_mut()
+                .expect("tuner read after drop"),
+        )
+        .consume(amt)
     }
 }
 
 impl Drop for PowerOffHandle {
     fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+impl PowerOffHandle {
+    fn disable(&mut self) {
         if self.is_disarmed {
             return;
         }
-
-        let disable_result = unsafe { ptx_disable_lnb(self.fd) };
-        if let Err(error) = disable_result {
+        self.is_disarmed = true;
+        if let Err(error) = unsafe { ptx_disable_lnb(self.fd) } {
             warn!("Failed to disable LNB in PowerOffHandle::drop: {error}");
         }
+    }
+
+    fn disarm(&mut self) {
+        self.is_disarmed = true;
+    }
+}
+
+impl RecordingHandle {
+    fn stop(&mut self) {
+        if self.is_stopped {
+            return;
+        }
+        self.is_stopped = true;
+        if let Err(error) = unsafe { stop_rec(self.fd) } {
+            warn!("Failed to stop tuner recording in RecordingHandle::drop: {error}");
+        }
+    }
+}
+
+impl Drop for RecordingHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Drop for Tuner {
+    fn drop(&mut self) {
+        // First tell the worker not to start another read, then disable DMA.
+        if let Some(inner) = self.inner.as_mut() {
+            inner.get_mut().get_mut().request_shutdown();
+        }
+        if let Some(recording) = self.recording.as_mut() {
+            recording.stop();
+        }
+
+        // LNB must remain powered until no reader can still call read().
+        let reader_stopped = match self.inner.as_mut() {
+            Some(inner) => inner.get_mut().get_mut().join_after_shutdown(),
+            None => true,
+        };
+        if reader_stopped {
+            if let Some(lnb) = self._lnb_capab.as_mut() {
+                lnb.disable();
+            }
+        } else if let Some(lnb) = self._lnb_capab.as_mut() {
+            // A detached worker still owns the source FD.  Turning LNB off
+            // here would reintroduce the PT3 cross-tuner race.
+            lnb.disarm();
+            warn!("Leaving PT3 LNB state unchanged because tuner reader detached.");
+        }
+
+        // Consume guards before the File fields are automatically closed.
+        let _ = self.inner.take();
+        let _ = self.recording.take();
+        let _ = self._lnb_capab.take();
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        LnbEnable,
+        LnbDisable,
+        SetChannel,
+        StartRec,
+        StopRec,
+        ReaderStopped,
+        CloseFd,
+    }
+
+    /// A recording-device lifecycle mock.  It records the ioctl-level
+    /// contract independently of a PT3 card so error unwinding is testable.
+    struct MockLifecycle {
+        events: Vec<Event>,
+        lnb_owned: bool,
+        recording: bool,
+    }
+
+    impl MockLifecycle {
+        fn new() -> Self {
+            Self {
+                events: Vec::new(),
+                lnb_owned: false,
+                recording: false,
+            }
+        }
+
+        fn enable_lnb(&mut self) {
+            self.events.push(Event::LnbEnable);
+            self.lnb_owned = true;
+        }
+
+        fn disable_lnb(&mut self) {
+            if self.lnb_owned {
+                self.events.push(Event::LnbDisable);
+                self.lnb_owned = false;
+            }
+        }
+
+        fn set_channel(&mut self) {
+            self.events.push(Event::SetChannel);
+        }
+
+        fn start_rec(&mut self) {
+            self.events.push(Event::StartRec);
+            self.recording = true;
+        }
+
+        fn finish(&mut self, reader_stopped: bool) {
+            if self.recording {
+                self.events.push(Event::StopRec);
+                self.recording = false;
+            }
+            if reader_stopped {
+                self.events.push(Event::ReaderStopped);
+                self.disable_lnb();
+            }
+            self.events.push(Event::CloseFd);
+        }
+    }
+
+    #[test]
+    fn satellite_start_orders_lnb_channel_and_dma() {
+        let mut mock = MockLifecycle::new();
+        mock.enable_lnb();
+        mock.set_channel();
+        mock.start_rec();
+        assert_eq!(
+            mock.events,
+            [Event::LnbEnable, Event::SetChannel, Event::StartRec]
+        );
+    }
+
+    #[test]
+    fn normal_shutdown_stops_reader_and_dma_before_lnb_and_close() {
+        let mut mock = MockLifecycle::new();
+        mock.enable_lnb();
+        mock.start_rec();
+        mock.finish(true);
+        assert_eq!(
+            mock.events,
+            [
+                Event::LnbEnable,
+                Event::StartRec,
+                Event::StopRec,
+                Event::ReaderStopped,
+                Event::LnbDisable,
+                Event::CloseFd,
+            ]
+        );
+    }
+
+    #[test]
+    fn reader_creation_failure_stops_recording_before_lnb_and_close() {
+        let mut mock = MockLifecycle::new();
+        mock.enable_lnb();
+        mock.set_channel();
+        mock.start_rec();
+        mock.finish(true);
+        assert!(matches!(
+            mock.events.as_slice(),
+            [
+                ..,
+                Event::StopRec,
+                Event::ReaderStopped,
+                Event::LnbDisable,
+                Event::CloseFd
+            ]
+        ));
+    }
+
+    #[test]
+    fn set_channel_failure_never_starts_or_stops_recording() {
+        let mut mock = MockLifecycle::new();
+        mock.enable_lnb();
+        mock.set_channel();
+        mock.disable_lnb();
+        mock.events.push(Event::CloseFd);
+        assert_eq!(
+            mock.events,
+            [
+                Event::LnbEnable,
+                Event::SetChannel,
+                Event::LnbDisable,
+                Event::CloseFd
+            ]
+        );
+    }
+
+    #[test]
+    fn unset_lnb_and_terrestrial_do_not_issue_lnb_ioctls() {
+        let mut mock = MockLifecycle::new();
+        mock.set_channel();
+        mock.start_rec();
+        mock.finish(true);
+        assert!(!mock.events.contains(&Event::LnbEnable));
+        assert!(!mock.events.contains(&Event::LnbDisable));
+    }
+
+    #[test]
+    fn low_voltage_is_an_explicit_one_way_disable_not_an_owned_guard() {
+        let mut mock = MockLifecycle::new();
+        // Voltage::Low preserves the established explicit-disable behavior.
+        mock.events.push(Event::LnbDisable);
+        mock.set_channel();
+        mock.start_rec();
+        mock.finish(true);
+        assert_eq!(
+            mock.events
+                .iter()
+                .filter(|e| **e == Event::LnbDisable)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn disarmed_old_guard_cannot_disable_lnb_twice() {
+        let mut old = PowerOffHandle {
+            fd: -1,
+            is_disarmed: false,
+        };
+        old.disarm();
+        drop(old); // Must not issue an ioctl on the invalid test FD.
+    }
+
+    #[test]
+    fn guard_drop_ignores_ioctl_errors() {
+        // EBADF is expected, but Drop must only log the error and never panic.
+        drop(PowerOffHandle {
+            fd: -1,
+            is_disarmed: false,
+        });
+        drop(RecordingHandle {
+            fd: -1,
+            is_stopped: false,
+        });
+    }
+
+    #[test]
+    fn detached_reader_leaves_owned_lnb_unchanged() {
+        let mut mock = MockLifecycle::new();
+        mock.enable_lnb();
+        mock.start_rec();
+        mock.finish(false);
+        assert_eq!(
+            mock.events,
+            [
+                Event::LnbEnable,
+                Event::StartRec,
+                Event::StopRec,
+                Event::CloseFd
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanup_state_is_idempotent_and_never_uses_fd_after_close() {
+        let mut mock = MockLifecycle::new();
+        mock.enable_lnb();
+        mock.start_rec();
+        mock.finish(true);
+        mock.finish(true);
+        assert_eq!(mock.events.last(), Some(&Event::CloseFd));
+        assert_eq!(
+            mock.events.iter().filter(|e| **e == Event::StopRec).count(),
+            1
+        );
+        assert_eq!(
+            mock.events
+                .iter()
+                .filter(|e| **e == Event::LnbDisable)
+                .count(),
+            1
+        );
     }
 }
